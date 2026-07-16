@@ -769,9 +769,21 @@ class ReproducibilityManager:
             if self.original_sigterm_handler:
                 signal.signal(signal.SIGTERM, self.original_sigterm_handler)
 
-        # Ensure distributed peers wait for main to finish uploads/cleanup
-        # No-op in single-process mode
-        barrier()
+        # Ensure distributed peers wait for main to finish uploads/cleanup.
+        # No-op in single-process mode.
+        #
+        # CRITICAL: only barrier on a CLEAN exit (exc_type is None). On an
+        # EXCEPTION exit this rank is unwinding due to an error (e.g. a CUDA OOM
+        # or kernel assert on one rank); its peers are still mid-training and
+        # will NEVER arrive at this barrier, so blocking here deadlocks the whole
+        # job and SWALLOWS the traceback — the failure surfaces only as an opaque
+        # NCCL collective-timeout on the healthy ranks 30 min later. Skipping the
+        # barrier on the error path lets the failing rank finish unwinding, print
+        # its traceback, and exit — the launcher (torchrun/submitit) then tears
+        # down the surviving ranks. Fixes the "masked single-rank error looks
+        # like a DDP hang" class.
+        if exc_type is None:
+            barrier()
 
     def _save_final_rng_state(self) -> None:
         """Saves the final RNG state to disk."""

@@ -458,3 +458,47 @@ def test_git_helpers_no_submodules_or_superprojects(git_repo: Path):
         assert superprojects == []
     finally:
         os.chdir(original_cwd)
+
+
+def test_exit_barrier_skipped_on_exception(git_repo: Path):
+    """The __exit__ barrier must run on a CLEAN exit but be SKIPPED on an
+    exception exit.
+
+    Rationale: on an exception the failing rank is unwinding due to an error
+    (e.g. a one-rank CUDA OOM); its peers are still training and never reach the
+    barrier, so blocking here would deadlock the whole job and mask the
+    traceback (surfacing only as an opaque NCCL collective timeout). See the
+    __exit__ barrier guard in reproducibility.py.
+    """
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(git_repo)
+
+        # __init__ also barriers once (before the rank-0 emptiness check), so we
+        # measure the DELTA that __exit__ adds rather than an absolute count.
+        # Each manager needs a fresh output dir (the emptiness guard rejects a
+        # dir that already holds reproducibility artifacts).
+
+        # Clean exit → __exit__ adds a barrier.
+        clean_dir = git_repo / "experiments" / "test-exp" / "runs_clean"
+        with patch("tunalab.reproducibility.barrier") as mock_barrier:
+            mgr = ReproducibilityManager(output_dir=str(clean_dir), is_main_process=True)
+            with mgr:
+                calls_at_enter = mock_barrier.call_count
+            assert mock_barrier.call_count == calls_at_enter + 1, (
+                "clean exit must add exactly one barrier"
+            )
+
+        # Exception exit → __exit__ adds NO barrier (no deadlock, traceback survives).
+        err_dir = git_repo / "experiments" / "test-exp" / "runs_err"
+        with patch("tunalab.reproducibility.barrier") as mock_barrier:
+            mgr = ReproducibilityManager(output_dir=str(err_dir), is_main_process=True)
+            with pytest.raises(RuntimeError, match="simulated one-rank failure"):
+                with mgr:
+                    calls_at_enter = mock_barrier.call_count
+                    raise RuntimeError("simulated one-rank failure")
+            assert mock_barrier.call_count == calls_at_enter, (
+                "exception exit must NOT add a barrier"
+            )
+    finally:
+        os.chdir(original_cwd)
