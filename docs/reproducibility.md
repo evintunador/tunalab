@@ -70,3 +70,26 @@ Symlinked directories are followed, so a checkpoint dir can be staged with one s
 - Rank 0 rejects an output dir whose `reproducibility/` is not empty, before any other rank writes to it, and every rank raises the same error.
 - SIGINT/SIGTERM on any rank saves that rank's final RNG state; the main process then uploads and every rank exits with code 1.
 - On a clean exit all ranks wait at a Gloo barrier (`cpu_barrier`) while the main process uploads, which keeps a long upload from tripping the NCCL watchdog. On an exception there is no barrier: the failing rank logs its own traceback and exits.
+
+## `tunalab repro`
+
+### match: which run produced this file?
+
+```bash
+tunalab repro match ckpts/best.pt --backup-root /shared/repro_backups [--user alice] [--date-from 2026-01-01] [--find-all]
+```
+
+The command hashes the file with the handler for its type and compares it against every sidecar of that type under the backup root. An equal aggregate hash is an exact match. For checkpoints, shared tensors give partial matches ranked by the fraction they share, e.g. a fine-tune that kept a pretrained encoder. Each match prints its backup dir, original path, commit and branch. The search scans backups linearly, so narrowing by `--user` or date speeds it up.
+
+### restore: rebuild a run
+
+```bash
+cd <a clone of the run's repo>
+tunalab repro restore <run output dir or backup dir> <empty work dir> [--no-venv]
+source <work dir>/activate.sh
+```
+
+- **Code.** The run's code goes into `<work dir>/code` as a new `git worktree`: the snapshot commit if the run made one (fetched from `origin` by SHA when needed), otherwise its commit plus the saved patch. Submodules are moved to their recorded commits and patched. Your current checkout is never modified.
+- **Environment.** `<work dir>/venv` gets the recorded package versions. Packages whose project lives in the checked-out code are reinstalled as editables. This uses uv when it is on `PATH`.
+- **Initial state.** `<work dir>/restore_manifest.json` holds each rank's initial RNG state and the run's torch determinism settings. `activate.sh` exports `TUNALAB_RESTORE_MANIFEST`, and a rerun with `ReproducibilityManager(..., restore_state=True)` applies both.
+- **Report.** The command prints the original argv and launcher-relevant env vars, and warns about differences: Python, OS, GPUs, CUDA/driver, world size, untracked files excluded for size, superprojects.
