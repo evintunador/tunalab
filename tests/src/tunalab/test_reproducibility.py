@@ -474,14 +474,13 @@ def test_exit_barrier_skipped_on_exception(git_repo: Path):
     try:
         os.chdir(git_repo)
 
-        # __init__ also barriers once (before the rank-0 emptiness check), so we
-        # measure the DELTA that __exit__ adds rather than an absolute count.
-        # Each manager needs a fresh output dir (the emptiness guard rejects a
-        # dir that already holds reproducibility artifacts).
+        # Measure the DELTA that __exit__ adds. Each manager needs a fresh output
+        # dir (the emptiness guard rejects a dir that already holds reproducibility
+        # artifacts).
 
         # Clean exit → __exit__ adds a barrier.
         clean_dir = git_repo / "experiments" / "test-exp" / "runs_clean"
-        with patch("tunalab.reproducibility.barrier") as mock_barrier:
+        with patch("tunalab.reproducibility.cpu_barrier") as mock_barrier:
             mgr = ReproducibilityManager(output_dir=str(clean_dir), is_main_process=True)
             with mgr:
                 calls_at_enter = mock_barrier.call_count
@@ -491,7 +490,7 @@ def test_exit_barrier_skipped_on_exception(git_repo: Path):
 
         # Exception exit → __exit__ adds NO barrier (no deadlock, traceback survives).
         err_dir = git_repo / "experiments" / "test-exp" / "runs_err"
-        with patch("tunalab.reproducibility.barrier") as mock_barrier:
+        with patch("tunalab.reproducibility.cpu_barrier") as mock_barrier:
             mgr = ReproducibilityManager(output_dir=str(err_dir), is_main_process=True)
             with pytest.raises(RuntimeError, match="simulated one-rank failure"):
                 with mgr:
@@ -502,3 +501,205 @@ def test_exit_barrier_skipped_on_exception(git_repo: Path):
             )
     finally:
         os.chdir(original_cwd)
+
+
+# --- Snapshot commits, pinning, size caps ---
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+def _git_info(manager: ReproducibilityManager) -> dict:
+    with open(Path(manager._repro_dir) / "git_info.json") as f:
+        return json.load(f)
+
+
+def test_clean_tree_pins_head_and_skips_snapshot(git_repo: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    head = _git(git_repo, "rev-parse", "HEAD")
+    with ReproducibilityManager(output_dir=str(git_repo / "out"), is_main_process=True) as rm:
+        info = _git_info(rm)
+    assert info["snapshot_ref"] == f"refs/snapshots/{head}"
+    assert _git(git_repo, "rev-parse", f"refs/snapshots/{head}") == head
+    assert "snapshot_commit" not in info
+
+
+def test_dirty_tree_snapshot_commit(git_repo: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    head = _git(git_repo, "rev-parse", "HEAD")
+    (git_repo / "file1.txt").write_text("modified content")
+    (git_repo / "new_file.py").write_text("print('hi')\n")
+    (git_repo / "staged.txt").write_text("staged")
+    _git(git_repo, "add", "staged.txt")
+    index_before = _git(git_repo, "diff", "--cached", "--name-only")
+
+    out_dir = git_repo / "out"
+    with ReproducibilityManager(output_dir=str(out_dir), is_main_process=True) as rm:
+        info = _git_info(rm)
+
+    sha = info["snapshot_commit"]
+    assert _git(git_repo, "rev-parse", f"refs/tunalab/runs/{sha}") == sha
+    assert _git(git_repo, "rev-parse", f"{sha}^") == head
+    assert _git(git_repo, "show", f"{sha}:file1.txt") == "modified content"
+    assert _git(git_repo, "show", f"{sha}:new_file.py") == "print('hi')"
+    assert _git(git_repo, "show", f"{sha}:staged.txt") == "staged"
+    # The user's HEAD and index are untouched; the RM's own output dir is in the snapshot
+    # only because this test writes it inside the repo.
+    assert _git(git_repo, "rev-parse", "HEAD") == head
+    assert _git(git_repo, "diff", "--cached", "--name-only") == index_before
+
+
+def test_large_untracked_files_excluded(git_repo: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    (git_repo / "small.txt").write_text("x" * 10)
+    (git_repo / "big.txt").write_text("y" * 5000)
+    with ReproducibilityManager(
+        output_dir=str(git_repo / "out"), is_main_process=True, max_untracked_file_bytes=1000,
+    ) as rm:
+        info = _git_info(rm)
+        patch_text = (Path(rm._repro_dir) / "uncommitted_changes.patch").read_text()
+    assert info["untracked_files_excluded"] == [{"path": "big.txt", "size_bytes": 5000}]
+    assert "small.txt" in patch_text and "big.txt" not in patch_text
+    tree = _git(git_repo, "ls-tree", "--name-only", info["snapshot_commit"]).split()
+    assert "small.txt" in tree and "big.txt" not in tree
+
+
+def test_snapshot_in_linked_worktree(git_repo: Path, tmp_path: Path, monkeypatch):
+    wt = tmp_path / "wt"
+    _git(git_repo, "worktree", "add", "-q", str(wt))
+    (wt / "file1.txt").write_text("from worktree")
+    monkeypatch.chdir(wt)
+    with ReproducibilityManager(output_dir=str(tmp_path / "out"), is_main_process=True) as rm:
+        sha = _git_info(rm)["snapshot_commit"]
+    assert _git(git_repo, "show", f"{sha}:file1.txt") == "from worktree"
+
+
+# --- Startup checks ---
+
+def test_world_size_without_process_group_raises(git_repo: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(RuntimeError, match="not initialized"):
+        ReproducibilityManager(output_dir=str(git_repo / "out"), is_main_process=True)
+
+
+def test_require_pushed(git_repo: Path, tmp_path: Path, monkeypatch):
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    _git(git_repo, "remote", "add", "origin", str(remote))
+    branch = _git(git_repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(git_repo, "push", "-q", "-u", "origin", branch)
+    monkeypatch.chdir(git_repo)
+
+    with ReproducibilityManager(output_dir=str(tmp_path / "ok"), is_main_process=True, require_pushed=True):
+        pass
+
+    (git_repo / "file1.txt").write_text("unpushed")
+    _git(git_repo, "commit", "-qam", "unpushed")
+    with pytest.raises(RuntimeError, match="must be pushed"):
+        ReproducibilityManager(output_dir=str(tmp_path / "bad"), is_main_process=True, require_pushed=True)
+
+
+# --- Loaded artifacts, worker seeds, RNG restore ---
+
+def test_record_loaded_artifacts_path_matches_in_memory(git_repo: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    model = torch.nn.Linear(4, 3)
+    ckpt = tmp_path / "pretrained.pt"
+    torch.save(model.state_dict(), ckpt)
+    with ReproducibilityManager(output_dir=str(tmp_path / "out"), is_main_process=True) as rm:
+        rm.record_loaded_artifacts(str(ckpt))
+        record = rm.record_loaded_artifacts({"encoder": model, "source": "s3://bucket/key"})
+    assert record[str(ckpt)]["aggregate"] == record["encoder"]["aggregate"]
+    assert record[str(ckpt)]["handler"] == "PyTorchCheckpointHandler"
+    assert record["source"] == "s3://bucket/key"
+    on_disk = json.loads((Path(rm._repro_dir) / "loaded_artifacts.json").read_text())
+    assert set(on_disk) == {str(ckpt), "encoder", "source"}
+
+
+def test_worker_init_fn_differs_by_rank(git_repo: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    with ReproducibilityManager(output_dir=str(tmp_path / "out"), is_main_process=True) as rm:
+        draws = {}
+        for rank in (0, 1):
+            rm.rank = rank
+            rm.get_worker_init_fn()(0)
+            draws[rank] = torch.rand(1).item()
+    assert draws[0] != draws[1]
+
+
+def test_restore_state_from_manifest(git_repo: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    torch.manual_seed(1234)
+    with ReproducibilityManager(output_dir=str(tmp_path / "first"), is_main_process=True) as rm:
+        expected = torch.rand(3)
+        state_path = Path(rm._repro_dir) / "rng_state_initial.pt"
+    manifest = tmp_path / "restore_manifest.json"
+    manifest.write_text(json.dumps({
+        "rng_states": {"0": str(state_path)},
+        "torch_repro_settings": {"float32_matmul_precision": "medium"},
+    }))
+    monkeypatch.setenv("TUNALAB_RESTORE_MANIFEST", str(manifest))
+    torch.manual_seed(999)
+    previous = torch.get_float32_matmul_precision()
+    try:
+        with ReproducibilityManager(output_dir=str(tmp_path / "second"), is_main_process=True, restore_state=True):
+            assert torch.equal(torch.rand(3), expected)
+            assert torch.get_float32_matmul_precision() == "medium"
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+def test_backup_root_backs_up_through_handlers(git_repo: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    backup_root = tmp_path / "backups"
+    with ReproducibilityManager(
+        output_dir=str(tmp_path / "out"), is_main_process=True, backup_root=str(backup_root),
+    ) as rm:
+        torch.save(torch.nn.Linear(2, 2).state_dict(), Path(rm.output_dir) / "model.pt")
+        backup_dir = Path(rm.backup_dir)
+    assert backup_dir.is_relative_to(backup_root)
+    assert (backup_dir / "model.pt.json").exists() and not (backup_dir / "model.pt").exists()
+    assert (backup_dir / "reproducibility" / "main" / "git_info.json").exists()
+
+
+# --- Two real processes over Gloo ---
+
+def _two_rank_worker(rank: int, port: int, repo: str, out_dir: str, results: str):
+    import torch.distributed as dist
+    os.chdir(repo)
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2")
+    dist.init_process_group("gloo", rank=rank, world_size=2)
+    try:
+        with ReproducibilityManager(output_dir=out_dir, is_main_process=rank == 0) as rm:
+            outcome = {"ok": True, "software_env": (Path(rm._repro_dir) / "software_environment.json").exists()}
+    except ValueError as e:
+        outcome = {"ok": False, "error": str(e)}
+    Path(results, f"rank{rank}.json").write_text(json.dumps(outcome))
+    dist.destroy_process_group()
+
+
+def _spawn_two_ranks(repo: Path, out_dir: Path, tmp_path: Path) -> dict:
+    import torch.multiprocessing as mp
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    results = tmp_path / f"results_{out_dir.name}"
+    results.mkdir()
+    mp.spawn(_two_rank_worker, args=(port, str(repo), str(out_dir), str(results)), nprocs=2, join=True)
+    return {r: json.loads((results / f"rank{r}.json").read_text()) for r in (0, 1)}
+
+
+def test_two_ranks_clean_start(git_repo: Path, tmp_path: Path):
+    outcome = _spawn_two_ranks(git_repo, tmp_path / "out_clean", tmp_path)
+    assert outcome[0] == {"ok": True, "software_env": True}
+    assert outcome[1] == {"ok": True, "software_env": False}
+
+
+def test_two_ranks_reused_output_dir_all_raise(git_repo: Path, tmp_path: Path):
+    out_dir = tmp_path / "out_reused"
+    (out_dir / "reproducibility" / "node_old_pid_1").mkdir(parents=True)
+    outcome = _spawn_two_ranks(git_repo, out_dir, tmp_path)
+    for rank in (0, 1):
+        assert outcome[rank]["ok"] is False
+        assert "already contains a 'reproducibility' folder" in outcome[rank]["error"]
