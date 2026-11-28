@@ -37,8 +37,11 @@ def save_reproducible_checkpoint(
     rm_metadata = {
         "git_info": rm.get_git_info(),
         "rng_state": rm.get_rng_states(),
+        "rng_state_initial": rm.initial_rng_state,
         "software_environment": rm.software_environment,
         "runtime_environment": rm.runtime_environment,
+        "run_invocation": rm.run_invocation,
+        "backup_dir": rm.backup_dir,
     }
     # Merge user metadata (if provided), with RM metadata taking precedence on conflict
     user_metadata = metadata.copy() if metadata is not None else {}
